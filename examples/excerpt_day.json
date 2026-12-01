@@ -1,0 +1,21 @@
+{
+  "programme": "river-excerpt",
+  "open_request_id": "excerpt-listen",
+  "recordings": {
+    "A": {"title": "河岸原声", "audio_b64": "QUJDRA=="},
+    "B": {"title": "街坊插话", "audio_b64": "eHk="}
+  },
+  "clips": [
+    {"recording": "A", "start": 0, "end": 2},
+    {"recording": "B", "start": 0, "end": 2},
+    {"recording": "A", "start": 1, "end": 4}
+  ],
+  "audio_b64": "QUJ4eUJDRA==",
+  "windows": [
+    {"start": 0, "end": 3, "ascii": "ABx"},
+    {"start": 3, "end": 6, "ascii": "yBC"},
+    {"start": 1, "end": 2, "ascii": "B"},
+    {"start": 4, "end": 5, "ascii": "B"},
+    {"start": 1, "end": 4, "ascii": "Bxy"}
+  ]
+}

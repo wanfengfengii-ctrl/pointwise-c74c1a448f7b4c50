@@ -1,0 +1,10 @@
+{
+  "recordings": {
+    "A": {"title": "河岸开场", "audio_b64": "QUJDRA=="},
+    "B": {"title": "河岸访谈", "audio_b64": "REVGRw=="}
+  },
+  "programme": "river-hour",
+  "independent_programme": "river-interview",
+  "clips": [{"recording": "A", "start": 1, "end": 3}, {"recording": "B", "start": 1, "end": 3}],
+  "replacement": {"title": "河岸开场", "audio_b64": "QVhZRA=="}
+}
