@@ -1,6 +1,7 @@
 import argparse
 import base64
 import json
+import sys
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -14,6 +15,9 @@ from app.archive.receipts import initialize_receipt_schema
 from app.archive.shift_log import initialize_shift_schema
 from app.editing.proof import initialize_proof_schema, proof
 from app.editing.revisions import initialize_revision_schema
+from app.excerpt.config import ConfigError, keygen as excerpt_keygen, load_config_key
+from app.excerpt.protocol import CropError, crop_transfer, verify_transfer
+from app.excerpt.store import initialize_excerpt_schema, issue_excerpt
 from app.listening.admission import open_listening
 from app.listening.closing import close_listening
 from app.listening.delivery import read_range
@@ -47,6 +51,7 @@ def initialize(data_dir):
         initialize_receipt_schema(db)
         initialize_provenance_schema(db)
         initialize_shift_schema(db)
+        initialize_excerpt_schema(db)
     return public, source
 
 
@@ -58,7 +63,8 @@ def _continue(*args):
     return False
 
 
-def build_service(data_dir, port=0, *, checkpoint=None, drop_reply=None):
+def build_service(data_dir, port=0, *, checkpoint=None, drop_reply=None,
+                  issuer_config=None):
     public, source = initialize(data_dir)
     checkpoint = checkpoint if checkpoint is not None else _continue
     drop_reply = drop_reply if drop_reply is not None else _continue
@@ -74,7 +80,38 @@ def build_service(data_dir, port=0, *, checkpoint=None, drop_reply=None):
         '/lookup': lambda request_id, kind=None: lookup(public, source, request_id, kind),
         '/source-status': lambda source_id: source_status(source, source_id),
     }
+    if issuer_config is not None:
+        signing_key = load_config_key(issuer_config)
+        actions['/excerpt-issue'] = lambda request_id, session_id, start, end: issue_excerpt(
+            public, source, signing_key, request_id, session_id, start, end, checkpoint,
+        )
+        actions['/excerpt-check'] = lambda excerpt_id, start, end, transfer: verify_transfer(
+            signing_key, excerpt_id, start, end, transfer,
+        )
     return _StationServer(('127.0.0.1', port), make_handler(actions, drop_reply))
+
+
+def build_verifier_service(verifier_config, port=0):
+    """核收站：配置唯一依赖，不打开任何业务库或数据目录。"""
+    verifier_key = load_config_key(verifier_config)
+    actions = {
+        '/excerpt-check': lambda excerpt_id, start, end, transfer: verify_transfer(
+            verifier_key, excerpt_id, start, end, transfer,
+        ),
+    }
+    return _StationServer(('127.0.0.1', port), make_handler(actions, _continue))
+
+
+@contextmanager
+def running_verifier(verifier_config, **options):
+    with build_verifier_service(verifier_config, **options) as server:
+        worker = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.025})
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 @contextmanager
@@ -166,7 +203,22 @@ def _demo(fixture_path):
     }, ensure_ascii=False, sort_keys=True))
 
 
-def main():
+def _run_excerpt_crop(args):
+    try:
+        package = json.loads(sys.stdin.read())
+        transfer = crop_transfer(package, args.start, args.end)
+    except (CropError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        print(f'excerpt-crop: {exc}', file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f'excerpt-crop: malformed package: {exc}', file=sys.stderr)
+        return 1
+    sys.stdout.write(json.dumps(transfer, ensure_ascii=False, separators=(',', ':')))
+    sys.stdout.write('\n')
+    return 0
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description='Community radio listening service')
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('init', 'serve'):
@@ -174,21 +226,75 @@ def main():
         command.add_argument('--data-dir', type=Path, required=True)
         if name == 'serve':
             command.add_argument('--port', type=int, default=8080)
+            command.add_argument('--issuer-config', type=Path, default=None,
+                                  help='发行配置（含摘样签名密钥）；提供后挂载 /excerpt-issue')
     demo = commands.add_parser('demo')
     demo.add_argument('--fixture', type=Path, default=Path('examples/day.json'))
-    args = parser.parse_args()
+
+    keygen = commands.add_parser('excerpt-keygen',
+                                 help='生成共享密钥的发行配置与核收配置')
+    keygen.add_argument('--issuer-config', type=Path, required=True)
+    keygen.add_argument('--verifier-config', type=Path, required=True)
+
+    crop = commands.add_parser('excerpt-crop',
+                               help='把 /excerpt-issue 的 package 裁成转交件')
+    crop.add_argument('--start', type=int, required=True)
+    crop.add_argument('--end', type=int, required=True)
+
+    station = commands.add_parser('excerpt-station',
+                                  help='仅凭核收配置运行 /excerpt-check 核收站')
+    station.add_argument('--port', type=int, default=8090)
+    station.add_argument('--verifier-config', type=Path, required=True)
+
+    args = parser.parse_args(argv)
     if args.command == 'init':
         initialize(args.data_dir)
-    elif args.command == 'demo':
+        return 0
+    if args.command == 'demo':
         _demo(args.fixture)
-    else:
-        with build_service(args.data_dir, args.port) as server:
-            print(f'Listening at 127.0.0.1:{server.server_port}', flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+        return 0
+    if args.command == 'excerpt-keygen':
+        try:
+            issuer_path, verifier_path = excerpt_keygen(
+                args.issuer_config, args.verifier_config,
+            )
+        except OSError as exc:
+            print(f'excerpt-keygen: {exc}', file=sys.stderr)
+            return 1
+        print(f'issuer config: {issuer_path}')
+        print(f'verifier config: {verifier_path}')
+        return 0
+    if args.command == 'excerpt-crop':
+        return _run_excerpt_crop(args)
+    if args.command == 'excerpt-station':
+        try:
+            server = build_verifier_service(args.verifier_config, args.port)
+        except ConfigError as exc:
+            print(f'excerpt-station: {exc}', file=sys.stderr)
+            return 1
+        print(f'Excerpt verifier at 127.0.0.1:{server.server_port}', flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+
+    # serve
+    try:
+        server_cm = build_service(args.data_dir, args.port, issuer_config=args.issuer_config)
+    except ConfigError as exc:
+        print(f'serve: {exc}', file=sys.stderr)
+        return 1
+    with server_cm as server:
+        print(f'Listening at 127.0.0.1:{server.server_port}', flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

@@ -1,6 +1,7 @@
 from app.archive.provenance import get_provenance
 from app.archive.receipts import get_first_receipt
 from app.archive.shift_log import append_closed_session, get_closed_session
+from app.excerpt.store import list_session_excerpts
 from app.listening.sessions import finish_session, get_session
 from app.recordings.storage import BusinessError, require_identifier, transaction
 
@@ -21,6 +22,10 @@ def close_listening(public, session_id):
                 'receipt': get_first_receipt(db, 'open', request_id),
                 'provenance': get_provenance(db, request_id)['provenance'],
             }
+            # 办理过摘样的闭听件才附 excerpts；普通听程与旧闭听件保持原样。
+            excerpts = list_session_excerpts(db, session_id)
+            if excerpts:
+                handover['excerpts'] = excerpts
             finish_session(db, session_id)
             append_closed_session(db, session_id, handover)
     return {'status': 'closed', 'handover': handover}
